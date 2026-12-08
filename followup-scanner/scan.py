@@ -184,6 +184,7 @@ def scan(con, silent_days, max_age_days, history):
             kind = "you"
 
         results.append({
+            "chat_id": chat_id,
             "kind": kind,
             "phone": phone,
             "raw": raw,
@@ -195,6 +196,15 @@ def scan(con, silent_days, max_age_days, history):
             "history": [(r[0], r[1], fmt_msg(r[2], r[3])) for r in reversed(rows)],
         })
     return results
+
+
+AI_SECTIONS = [
+    ("esperando_cliente", "Follow-ups abertos (esperando o cliente)"),
+    ("promessa_minha", "Promessas suas (o cliente esta esperando vc)"),
+    ("encerrado", "Encerrados"),
+    ("pessoal", "Pessoais e outros"),
+]
+PRIO = {"alta": 0, "media": 1, "baixa": 2}
 
 
 def render(results, names, silent_days, out_path):
@@ -214,15 +224,37 @@ def render(results, names, silent_days, out_path):
         if r["archived"]:
             tags.append('<span class="tag">arquivado</span>')
         open_link = f'<a href="{link}" target="_blank">abrir</a>' if link else ""
+        ai = r.get("ai")
+        extra, low = "", r["closing"]
+        if ai:
+            tags.insert(0, f'<span class="tag p-{ai["prioridade"]}">{ai["prioridade"]}</span>')
+            low = ai["categoria"] in ("encerrado", "pessoal")
+            if ai["pendente"]:
+                extra += f'<div class="pend">{html.escape(ai["pendente"])}</div>'
+            if ai["sugestao"]:
+                extra += f'<div class="sug">{html.escape(ai["sugestao"])}</div>'
         return (
-            f'<tr class="{"low" if r["closing"] else ""}"><td>{r["days"]}d</td><td><b>{who}</b> {"".join(tags)}<br>{open_link}</td>'
-            f"<td>{last}<details><summary>ultimas mensagens</summary>{hist}</details></td></tr>"
+            f'<tr class="{"low" if low else ""}"><td>{r["days"]}d</td><td><b>{who}</b> {"".join(tags)}<br>{open_link}</td>'
+            f"<td>{extra}{last}<details><summary>ultimas mensagens</summary>{hist}</details></td></tr>"
         )
 
-    def section(kind, title):
-        rows = sorted((r for r in results if r["kind"] == kind), key=lambda r: (-r["score"], r["days"]))
+    def table(rows, title, closed=False):
         body = "".join(row_html(r) for r in rows) or '<tr><td colspan="3">Nada aqui.</td></tr>'
-        return f"<h2>{title} ({len(rows)})</h2><table><tr><th>Silencio</th><th>Contato</th><th>Ultima mensagem</th></tr>{body}</table>"
+        t = f"<table><tr><th>Silencio</th><th>Contato</th><th>Ultima mensagem</th></tr>{body}</table>"
+        if closed:
+            return f"<details><summary><h2>{title} ({len(rows)})</h2></summary>{t}</details>"
+        return f"<h2>{title} ({len(rows)})</h2>{t}"
+
+    def section(kind, title):
+        rows = sorted((r for r in results if r["kind"] == kind and not r.get("ai")), key=lambda r: (-r["score"], r["days"]))
+        if not rows and any(r.get("ai") for r in results):
+            return ""
+        return table(rows, title + (" (ainda nao classificados)" if any(r.get("ai") for r in results) else ""))
+
+    def ai_section(cat, title):
+        rows = sorted((r for r in results if r.get("ai", {}).get("categoria") == cat),
+                      key=lambda r: (PRIO.get(r["ai"]["prioridade"], 3), r["days"]))
+        return table(rows, title, closed=cat in ("encerrado", "pessoal"))
 
     page = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>Follow-ups</title>
 <style>
@@ -233,10 +265,13 @@ td:first-child{{white-space:nowrap;font-weight:600}}
 tr.low{{opacity:.5}} .tag{{font-size:11px;background:#eee;border-radius:4px;padding:1px 5px;margin-left:4px}}
 .m{{padding:3px 6px;margin:2px 0;border-radius:4px;font-size:13px}} .me{{background:#dcf8c6;margin-left:40px}}
 .them{{background:#f1f1f1;margin-right:40px}} .m span{{color:#888;font-size:11px}} a{{color:#0a7}}
+.pend{{font-weight:600;margin-bottom:4px}} .sug{{background:#eef6ff;border-left:3px solid #4a90d9;padding:4px 8px;margin:4px 0;font-size:14px}}
+.p-alta{{background:#fdd}} .p-media{{background:#ffe9b3}} summary h2{{display:inline}}
 </style></head><body>
 <h1>Follow-ups</h1>
 <p>Gerado em {dt.datetime.now():%d/%m/%Y %H:%M}. Conversas sem resposta ha mais de {silent_days} dias.
 Os mais provaveis de precisar de follow-up aparecem primeiro. Em cinza, conversas que parecem encerradas.</p>
+{"".join(ai_section(c, t) for c, t in AI_SECTIONS) if any(r.get("ai") for r in results) else ""}
 {section("them", "Esperando o cliente (sua mensagem foi a ultima)")}
 {section("you", "Esperando vc (a mensagem do cliente foi a ultima)")}
 </body></html>"""
@@ -252,6 +287,8 @@ def main():
     p.add_argument("--max-age-days", type=int, default=730, help="ignore chats quiet longer than this; 0 = no limit (default 730)")
     p.add_argument("--history", type=int, default=15, help="messages to show per chat (default 15)")
     p.add_argument("--out", help="report path (default: followups.html next to the db)")
+    p.add_argument("--classify", nargs="?", const=-1, type=int, metavar="N",
+                   help="sort chats with Claude; N = max new chats this run (omit N for all)")
     p.add_argument("--diagnose", action="store_true", help="print counts only, no report")
     p.add_argument("--no-open", action="store_true", help="don't open the report in the browser")
     a = p.parse_args()
@@ -265,6 +302,11 @@ def main():
 
     names = load_contacts(a.contacts)
     results = scan(con, a.silent_days, a.max_age_days, a.history)
+    if a.classify is not None:
+        import classify
+
+        cache = os.path.join(os.path.dirname(os.path.abspath(a.db)), "classified.json")
+        classify.classify(results, names, cache, None if a.classify < 0 else a.classify)
     out = a.out or os.path.join(os.path.dirname(os.path.abspath(a.db)), "followups.html")
     render(results, names, a.silent_days, out)
     them = sum(r["kind"] == "them" for r in results)
