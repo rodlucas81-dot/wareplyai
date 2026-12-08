@@ -1,0 +1,6 @@
+*.db
+*.crypt14
+*.crypt15
+*.vcf
+*.csv
+followups.html
