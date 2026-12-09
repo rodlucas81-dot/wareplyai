@@ -1,0 +1,18 @@
+# Netlify settings for this app. In the Netlify site settings, set
+# Base directory = lenderpulse, so this file (not the repo root one) applies.
+# Netlify detects Next.js and adds its runtime automatically.
+[build]
+  command = "npm run build"
+  publish = ".next"
+
+[build.environment]
+  NODE_VERSION = "22"
+  NEXT_TELEMETRY_DISABLED = "1"
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Frame-Options = "DENY"
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "same-origin"
+    X-Robots-Tag = "noindex, nofollow"
